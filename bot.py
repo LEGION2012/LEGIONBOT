@@ -1153,7 +1153,7 @@ async def self_ping_worker(port: int) -> None:
     elif not url.endswith("/"):
         url = f"{url}/"
 
-    async with web.ClientSession() as session:
+    async with ClientSession() as session:
         while True:
             await asyncio.sleep(240)
             try:
