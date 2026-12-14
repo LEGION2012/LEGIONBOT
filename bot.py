@@ -8,10 +8,15 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    CallbackQuery,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+)
 from aiogram.types.input_file import FSInputFile
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "8986650262:AAG-TzCHLDLMu8NVSmfRRdjFxF9zjMtbgOw")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "8986650262:AAG-TzCHLDLMu8NVSmfRRdJFxF9zjMtbgOw")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "6867185405"))
 STORE_URL = "https://ваш-магазин.рф"
 ANKETA_FILE = "anketa.docx"
@@ -27,12 +32,18 @@ ADMIN_ORDER_ENABLED = False
 
 
 class RegistrationStates(StatesGroup):
+    waiting_child_name = State()
     waiting_dob = State()
     waiting_weight = State()
 
 
 class BroadcastStates(StatesGroup):
     waiting_group_text = State()
+
+
+class PollStates(StatesGroup):
+    waiting_question = State()
+    waiting_options = State()
 
 
 class OrderStates(StatesGroup):
@@ -62,10 +73,27 @@ def group_label(group_code: str | None) -> str:
 
 def branch_label(branch_code: str | None) -> str:
     if branch_code == BRANCH_1:
-        return "Филиал 1"
+        return "Легион Малиновского"
     if branch_code == BRANCH_2:
-        return "Филиал 2"
+        return "Легион Таирова"
     return "Не выбран"
+
+
+def audience_label(target: str) -> str:
+    if target == "all":
+        return "Весь клуб"
+    if target == "squad":
+        return "Сборная"
+    if target.startswith("branch:"):
+        return branch_label(target.split(":", 1)[1])
+    return target
+
+
+async def notify_admin(bot: Bot, text: str) -> None:
+    try:
+        await bot.send_message(ADMIN_ID, text, parse_mode="HTML")
+    except Exception:
+        pass
 
 
 async def init_db() -> None:
@@ -81,11 +109,21 @@ async def init_db() -> None:
                 paid_month TEXT DEFAULT NULL,
                 paid_at TEXT DEFAULT NULL,
                 is_squad INTEGER DEFAULT 0,
+                child_name TEXT DEFAULT NULL,
                 dob TEXT DEFAULT NULL,
                 weight TEXT DEFAULT NULL
             )
             """
         )
+        cur = await db.execute("PRAGMA table_info(users)")
+        cols = {row[1] for row in await cur.fetchall()}
+        if "child_name" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN child_name TEXT DEFAULT NULL")
+        if "dob" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN dob TEXT DEFAULT NULL")
+        if "weight" not in cols:
+            await db.execute("ALTER TABLE users ADD COLUMN weight TEXT DEFAULT NULL")
+
         await db.execute(
             """
             CREATE TABLE IF NOT EXISTS blacklist (
@@ -138,6 +176,15 @@ async def set_user_branch(tg_id: int, branch: str) -> None:
         await db.commit()
 
 
+async def set_user_child_info(tg_id: int, child_name: str, dob: str) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET child_name = ?, dob = ? WHERE tg_id = ?",
+            (child_name, dob, tg_id),
+        )
+        await db.commit()
+
+
 async def delete_and_blacklist_user(tg_id: int) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute("DELETE FROM users WHERE tg_id = ?", (tg_id,))
@@ -179,12 +226,17 @@ async def toggle_payment(tg_id: int) -> bool:
         return not is_paid_now
 
 
-async def update_squad_data(tg_id: int, dob: str | None = None, weight: str | None = None) -> None:
+async def update_squad_data(
+    tg_id: int,
+    child_name: str | None = None,
+    dob: str | None = None,
+    weight: str | None = None,
+) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
-        if dob:
+        if child_name and dob:
             await db.execute(
-                "UPDATE users SET weight = ?, dob = ? WHERE tg_id = ?",
-                (weight, dob, tg_id),
+                "UPDATE users SET child_name = ?, dob = ?, weight = ? WHERE tg_id = ?",
+                (child_name, dob, weight, tg_id),
             )
         else:
             await db.execute(
@@ -194,7 +246,12 @@ async def update_squad_data(tg_id: int, dob: str | None = None, weight: str | No
         await db.commit()
 
 
-async def save_gear_order(tg_id: int, full_name: str, username: str | None, details: str) -> None:
+async def save_gear_order(
+    tg_id: int,
+    full_name: str,
+    username: str | None,
+    details: str,
+) -> None:
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
@@ -206,31 +263,83 @@ async def save_gear_order(tg_id: int, full_name: str, username: str | None, deta
         await db.commit()
 
 
+async def get_audience_ids(target: str) -> list[int]:
+    query = "SELECT tg_id FROM users"
+    params: tuple = ()
+    if target == "squad":
+        query += " WHERE is_squad = 1"
+    elif target.startswith("branch:"):
+        branch_code = target.split(":", 1)[1]
+        query += " WHERE branch = ?"
+        params = (branch_code,)
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(query, params)
+        rows = await cur.fetchall()
+    return [row[0] for row in rows]
+
+
 async def generate_excel_report(filepath: str = "club_report.xlsx") -> str:
     wb = Workbook()
 
     ws_users = wb.active
     ws_users.title = "Пользователи и оплаты"
-    ws_users.append(["TG ID", "Имя", "Username", "Филиал", "Группа", "Оплаченный месяц", "Дата/время оплаты"])
+    ws_users.append([
+        "TG ID",
+        "Имя родителя",
+        "Username",
+        "Филиал",
+        "Группа",
+        "ФИО ребенка",
+        "Дата рождения",
+        "Оплаченный месяц",
+        "Дата/время оплаты",
+    ])
 
     ws_squad = wb.create_sheet("Сборная")
-    ws_squad.append(["TG ID", "Имя", "Username", "Филиал", "Дата рождения", "Вес (кг)"])
+    ws_squad.append([
+        "TG ID",
+        "Имя родителя",
+        "Username",
+        "Филиал",
+        "ФИО ребенка",
+        "Дата рождения",
+        "Вес (кг)",
+    ])
 
     ws_orders = wb.create_sheet("Заказы экипировки")
     ws_orders.append(["ID заказа", "TG ID", "Имя", "Username", "Состав заказа", "Дата/время"])
 
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT tg_id, full_name, username, branch, group_name, paid_month, paid_at FROM users ORDER BY full_name"
+            "SELECT tg_id, full_name, username, branch, group_name, child_name, dob, paid_month, paid_at FROM users ORDER BY full_name"
         )
         for row in await cur.fetchall():
-            ws_users.append([row[0], row[1], row[2] or "", branch_label(row[3]), group_label(row[4]), row[5] or "", row[6] or ""])
+            ws_users.append([
+                row[0],
+                row[1],
+                row[2] or "",
+                branch_label(row[3]),
+                group_label(row[4]),
+                row[5] or "",
+                row[6] or "",
+                row[7] or "",
+                row[8] or "",
+            ])
 
         cur = await db.execute(
-            "SELECT tg_id, full_name, username, branch, dob, weight FROM users WHERE is_squad = 1 ORDER BY full_name"
+            "SELECT tg_id, full_name, username, branch, child_name, dob, weight FROM users WHERE is_squad = 1 ORDER BY full_name"
         )
         for row in await cur.fetchall():
-            ws_squad.append([row[0], row[1], row[2] or "", branch_label(row[3]), row[4] or "", row[5] or ""])
+            ws_squad.append([
+                row[0],
+                row[1],
+                row[2] or "",
+                branch_label(row[3]),
+                row[4] or "",
+                row[5] or "",
+                row[6] or "",
+            ])
 
         cur = await db.execute(
             "SELECT id, tg_id, full_name, username, details, created_at FROM orders ORDER BY id DESC"
@@ -246,8 +355,8 @@ def select_branch_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="📍 Филиал 1", callback_data=f"branch:{BRANCH_1}"),
-                InlineKeyboardButton(text="📍 Филиал 2", callback_data=f"branch:{BRANCH_2}"),
+                InlineKeyboardButton(text="📍 Легион Малиновского", callback_data=f"branch:{BRANCH_1}"),
+                InlineKeyboardButton(text="📍 Легион Таирова", callback_data=f"branch:{BRANCH_2}"),
             ]
         ]
     )
@@ -281,13 +390,25 @@ def admin_assign_kb(target_id: int) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="Сборная (Филиал 1)", callback_data=f"adm:set:{target_id}:{BRANCH_1}:{GROUP_SQUAD}"),
-                InlineKeyboardButton(text="Посетители (Филиал 1)", callback_data=f"adm:set:{target_id}:{BRANCH_1}:{GROUP_VISITORS}"),
+                InlineKeyboardButton(
+                    text="Сборная (Легион Малиновского)",
+                    callback_data=f"adm:set:{target_id}:{BRANCH_1}:{GROUP_SQUAD}",
+                ),
+                InlineKeyboardButton(
+                    text="Посетители (Легион Малиновского)",
+                    callback_data=f"adm:set:{target_id}:{BRANCH_1}:{GROUP_VISITORS}",
+                ),
             ],
             [
-                InlineKeyboardButton(text="Сборная (Филиал 2)", callback_data=f"adm:set:{target_id}:{BRANCH_2}:{GROUP_SQUAD}"),
-                InlineKeyboardButton(text="Посетители (Филиал 2)", callback_data=f"adm:set:{target_id}:{BRANCH_2}:{GROUP_VISITORS}"),
-            ]
+                InlineKeyboardButton(
+                    text="Сборная (Легион Таирова)",
+                    callback_data=f"adm:set:{target_id}:{BRANCH_2}:{GROUP_SQUAD}",
+                ),
+                InlineKeyboardButton(
+                    text="Посетители (Легион Таирова)",
+                    callback_data=f"adm:set:{target_id}:{BRANCH_2}:{GROUP_VISITORS}",
+                ),
+            ],
         ]
     )
 
@@ -303,10 +424,14 @@ def admin_menu_kb() -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text="👥 Новые пользователи", callback_data="adm:new_users")],
             [InlineKeyboardButton(text="💳 Оплаты за текущий месяц", callback_data="adm:payments")],
             [InlineKeyboardButton(text="📨 Рассылка: Весь клуб", callback_data="adm:bcast:all")],
-            [InlineKeyboardButton(text="📨 Рассылка: Филиал 1", callback_data=f"adm:bcast:branch:{BRANCH_1}")],
-            [InlineKeyboardButton(text="📨 Рассылка: Филиал 2", callback_data=f"adm:bcast:branch:{BRANCH_2}")],
+            [InlineKeyboardButton(text="📨 Рассылка: Легион Малиновского", callback_data=f"adm:bcast:branch:{BRANCH_1}")],
+            [InlineKeyboardButton(text="📨 Рассылка: Легион Таирова", callback_data=f"adm:bcast:branch:{BRANCH_2}")],
+            [InlineKeyboardButton(text="📊 Голосование: Весь клуб", callback_data="adm:poll:all")],
+            [InlineKeyboardButton(text="📊 Голосование: Легион Малиновского", callback_data=f"adm:poll:branch:{BRANCH_1}")],
+            [InlineKeyboardButton(text="📊 Голосование: Легион Таирова", callback_data=f"adm:poll:branch:{BRANCH_2}")],
+            [InlineKeyboardButton(text="📊 Голосование: Сборная", callback_data="adm:poll:squad")],
             [InlineKeyboardButton(text="🏆 Список сборной", callback_data="adm:squad_list")],
-            [InlineKeyboardButton(text="📊 Выгрузить отчет (Excel)", callback_data="adm:export_excel")],
+            [InlineKeyboardButton(text="📁 Выгрузить отчет (Excel)", callback_data="adm:export_excel")],
             [InlineKeyboardButton(text="🗑 Удалить пользователя (ЧС)", callback_data="adm:delete_menu")],
             [InlineKeyboardButton(text=order_btn_text, callback_data="adm:toggle_order")],
         ]
@@ -317,7 +442,7 @@ dp = Dispatcher()
 
 
 @dp.message(CommandStart())
-async def cmd_start(message: Message, state: FSMContext) -> None:
+async def cmd_start(message: Message, state: FSMContext, bot: Bot) -> None:
     user = message.from_user
     if not user:
         return
@@ -326,32 +451,80 @@ async def cmd_start(message: Message, state: FSMContext) -> None:
         return
 
     await state.clear()
-    await upsert_user(user.id, user.full_name, user.username)
 
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT branch FROM users WHERE tg_id = ?", (user.id,))
+        cur = await db.execute(
+            "SELECT branch, group_name, child_name, dob FROM users WHERE tg_id = ?",
+            (user.id,),
+        )
         row = await cur.fetchone()
-        if not row or not row[0]:
-            await message.answer(
-                "Здравствуйте! Выберите ваш филиал:",
-                reply_markup=select_branch_kb()
-            )
-        else:
-            branch_name = branch_label(row[0])
-            await message.answer(
-                f"Здравствуйте! Вы привязаны к филиалу: <b>{branch_name}</b>.",
-                parse_mode="HTML"
-            )
+
+    is_first_time = row is None
+    await upsert_user(user.id, user.full_name, user.username)
+
+    if is_first_time:
+        await notify_admin(
+            bot,
+            f"👤 <b>Новый пользователь открыл бота</b>\n"
+            f"Родитель: {user.full_name} (@{user.username or 'нет'})\n"
+            f"ID: <code>{user.id}</code>",
+        )
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT branch, group_name, child_name, dob FROM users WHERE tg_id = ?",
+            (user.id,),
+        )
+        row = await cur.fetchone()
+
+    branch, group_name, child_name, dob = row if row else (None, None, None, None)
+
+    if not branch:
+        await message.answer(
+            "Здравствуйте! Выберите ваш филиал:",
+            reply_markup=select_branch_kb(),
+        )
+    elif not child_name or not dob:
+        await state.update_data(reg_flow=True, branch=branch)
+        await state.set_state(RegistrationStates.waiting_child_name)
+        await message.answer(
+            f"Филиал: <b>{branch_label(branch)}</b>.\n"
+            "Для завершения регистрации введите <b>фамилию и имя ребёнка</b>:",
+            parse_mode="HTML",
+        )
+    elif group_name:
+        is_squad = bool(group_name == GROUP_SQUAD)
+        await message.answer(
+            f"Здравствуйте! Вы привязаны к филиалу: <b>{branch_label(branch)}</b>\n"
+            f"Ребёнок: <b>{child_name}</b> ({dob}).",
+            parse_mode="HTML",
+            reply_markup=main_menu_kb(is_squad),
+        )
+    else:
+        await message.answer(
+            f"Здравствуйте! Вы привязаны к филиалу: <b>{branch_label(branch)}</b>\n"
+            f"Ребёнок: <b>{child_name}</b> ({dob}).\n"
+            "Тренер распределит вас в группу в ближайшее время.",
+            parse_mode="HTML",
+        )
 
 
 @dp.callback_query(F.data.startswith("branch:"))
-async def cb_select_branch(callback: CallbackQuery) -> None:
-    branch = callback.data.split(":")[1]
-    await set_user_branch(callback.from_user.id, branch)
+async def cb_select_branch(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
+    if await is_blacklisted(callback.from_user.id):
+        await callback.answer("Доступ ограничен.", show_alert=True)
+        return
+    branch = callback.data.split(":", 1)[1]
+    user = callback.from_user
+    await set_user_branch(user.id, branch)
+
+    await state.update_data(reg_flow=True, branch=branch)
+    await state.set_state(RegistrationStates.waiting_child_name)
+
     await callback.message.edit_text(
-        f"Вы выбрали <b>{branch_label(branch)}</b>.\n"
-        "Тренер распределит вас в нужную группу в ближайшее время.",
-        parse_mode="HTML"
+        f"Вы выбрали <b>{branch_label(branch)}</b>.\n\n"
+        "Теперь введите <b>фамилию и имя ребёнка</b>:",
+        parse_mode="HTML",
     )
     await callback.answer()
 
@@ -362,10 +535,16 @@ async def cb_user_absent(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Доступ ограничен.", show_alert=True)
         return
     user = callback.from_user
-    await bot.send_message(
-        ADMIN_ID,
-        f"⚠️ Родитель <b>{user.full_name}</b> (@{user.username or 'нет'}) сообщил об отсутствии на тренировке.",
-        parse_mode="HTML",
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT child_name, branch FROM users WHERE tg_id = ?", (user.id,))
+        row = await cur.fetchone()
+    child_str = f"\nРебенок: {row[0]}" if row and row[0] else ""
+    branch_str = f"\nФилиал: {branch_label(row[1])}" if row and row[1] else ""
+
+    await notify_admin(
+        bot,
+        f"⚠️ <b>Сообщение об отсутствии</b>\n"
+        f"Родитель: {user.full_name} (@{user.username or 'нет'}){child_str}{branch_str}",
     )
     await callback.answer("Уведомление отправлено тренеру!", show_alert=True)
 
@@ -383,13 +562,18 @@ async def cb_user_pay(callback: CallbackQuery, state: FSMContext, bot: Bot) -> N
     await state.set_state(PaymentStates.waiting_receipt)
     await state.update_data(paid_month=month_key, paid_at=paid_at)
 
-    await bot.send_message(
-        ADMIN_ID,
-        f"💳 <b>Оплата зафиксирована</b>\n"
-        f"Родитель: {user.full_name} (@{user.username or 'нет'})\n"
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT child_name, branch FROM users WHERE tg_id = ?", (user.id,))
+        row = await cur.fetchone()
+    child_str = f"\nРебенок: {row[0]}" if row and row[0] else ""
+    branch_str = f"\nФилиал: {branch_label(row[1])}" if row and row[1] else ""
+
+    await notify_admin(
+        bot,
+        f"💳 <b>Подтверждена оплата</b>\n"
+        f"Родитель: {user.full_name} (@{user.username or 'нет'}){child_str}{branch_str}\n"
         f"Месяц: {month_key}\n"
         f"Дата/время: {paid_at}",
-        parse_mode="HTML",
     )
 
     await callback.message.answer(
@@ -402,8 +586,13 @@ async def cb_user_pay(callback: CallbackQuery, state: FSMContext, bot: Bot) -> N
 
 
 @dp.callback_query(F.data == "user:pay_skip_receipt")
-async def cb_user_pay_skip(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_user_pay_skip(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     await state.clear()
+    user = callback.from_user
+    await notify_admin(
+        bot,
+        f"⏭ <b>Оплата без чека</b>\nРодитель: {user.full_name} (@{user.username or 'нет'}) пропустил отправку чека.",
+    )
     await callback.message.edit_text("Оплата подтверждена без прикрепления чека. Спасибо!")
     await callback.answer()
 
@@ -416,17 +605,26 @@ async def msg_user_pay_receipt(message: Message, state: FSMContext, bot: Bot) ->
     user = message.from_user
     await state.clear()
 
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT child_name, branch FROM users WHERE tg_id = ?", (user.id,))
+        row = await cur.fetchone()
+    child_str = f"\nРебенок: {row[0]}" if row and row[0] else ""
+    branch_str = f"\nФилиал: {branch_label(row[1])}" if row and row[1] else ""
+
     caption = (
         f"🧾 <b>Чек об оплате</b>\n"
-        f"Родитель: {user.full_name} (@{user.username or 'нет'})\n"
+        f"Родитель: {user.full_name} (@{user.username or 'нет'}){child_str}{branch_str}\n"
         f"Месяц: {paid_month}\n"
         f"Время: {paid_at}"
     )
 
-    if message.photo:
-        await bot.send_photo(ADMIN_ID, photo=message.photo[-1].file_id, caption=caption, parse_mode="HTML")
-    elif message.document:
-        await bot.send_document(ADMIN_ID, document=message.document.file_id, caption=caption, parse_mode="HTML")
+    try:
+        if message.photo:
+            await bot.send_photo(ADMIN_ID, photo=message.photo[-1].file_id, caption=caption, parse_mode="HTML")
+        elif message.document:
+            await bot.send_document(ADMIN_ID, document=message.document.file_id, caption=caption, parse_mode="HTML")
+    except Exception:
+        pass
 
     await message.answer("Чек передан тренеру. Спасибо!")
 
@@ -437,6 +635,11 @@ async def cb_user_anketa(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Доступ ограничен.", show_alert=True)
         return
     if os.path.exists(ANKETA_FILE):
+        user = callback.from_user
+        await notify_admin(
+            bot,
+            f"📋 <b>Скачивание анкеты</b>\nРодитель: {user.full_name} (@{user.username or 'нет'})",
+        )
         await bot.send_document(chat_id=callback.from_user.id, document=FSInputFile(ANKETA_FILE))
         await callback.answer("Анкета отправлена в чат.")
     else:
@@ -444,13 +647,18 @@ async def cb_user_anketa(callback: CallbackQuery, bot: Bot) -> None:
 
 
 @dp.callback_query(F.data == "user:order_menu")
-async def cb_user_order_menu(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_user_order_menu(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if await is_blacklisted(callback.from_user.id):
         await callback.answer("Доступ ограничен.", show_alert=True)
         return
     if not ADMIN_ORDER_ENABLED:
         await callback.answer("Временно прием заказов закрыт тренером.", show_alert=True)
         return
+    user = callback.from_user
+    await notify_admin(
+        bot,
+        f"🛡 <b>Открыл меню заказа экипировки</b>\nРодитель: {user.full_name} (@{user.username or 'нет'})",
+    )
     await state.set_state(OrderStates.waiting_gear_details)
     await callback.message.answer(
         "📝 <b>Заказ экипировки</b>\n\n"
@@ -470,43 +678,111 @@ async def process_gear_order(message: Message, state: FSMContext, bot: Bot) -> N
     await state.clear()
     await save_gear_order(user.id, user.full_name, user.username, message.text)
 
-    await bot.send_message(
-        ADMIN_ID,
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT child_name, branch FROM users WHERE tg_id = ?", (user.id,))
+        row = await cur.fetchone()
+    child_str = f"\nРебенок: {row[0]}" if row and row[0] else ""
+    branch_str = f"\nФилиал: {branch_label(row[1])}" if row and row[1] else ""
+
+    await notify_admin(
+        bot,
         f"🥋 <b>Новый заказ экипировки:</b>\n"
-        f"От: {user.full_name} (@{user.username or 'нет'})\n\n"
+        f"Родитель: {user.full_name} (@{user.username or 'нет'}){child_str}{branch_str}\n\n"
         f"<pre>{message.text}</pre>",
-        parse_mode="HTML",
     )
     await message.answer("Ваш заказ принят и сохранен для тренера!")
 
 
 @dp.callback_query(F.data == "squad:comp")
-async def cb_squad_comp_start(callback: CallbackQuery, state: FSMContext) -> None:
+async def cb_squad_comp_start(callback: CallbackQuery, state: FSMContext, bot: Bot) -> None:
     if await is_blacklisted(callback.from_user.id):
         await callback.answer("Доступ ограничен.", show_alert=True)
         return
     user = callback.from_user
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT dob FROM users WHERE tg_id = ?", (user.id,))
+        cur = await db.execute("SELECT child_name, dob FROM users WHERE tg_id = ?", (user.id,))
         row = await cur.fetchone()
 
-    if row and row[0]:
-        await state.update_data(dob=row[0])
+    await notify_admin(
+        bot,
+        f"🏆 <b>Начал запись на соревнования</b>\n"
+        f"Родитель: {user.full_name} (@{user.username or 'нет'})"
+        f"{f' | Ребенок: {row[0]}' if row and row[0] else ''}",
+    )
+
+    if row and row[0] and row[1]:
+        await state.update_data(reg_flow=False, child_name=row[0], dob=row[1])
         await state.set_state(RegistrationStates.waiting_weight)
-        await callback.message.answer("Введите актуальный вес ребенка (например: 34.5):")
+        await callback.message.answer(
+            f"Ребёнок: <b>{row[0]}</b> ({row[1]}).\n"
+            "Введите актуальный вес ребёнка (например: 34.5):",
+            parse_mode="HTML",
+        )
     else:
-        await state.set_state(RegistrationStates.waiting_dob)
-        await callback.message.answer("Укажите дату рождения ребенка (ДД.ММ.ГГГГ):")
+        await state.update_data(reg_flow=False)
+        await state.set_state(RegistrationStates.waiting_child_name)
+        await callback.message.answer("Введите фамилию и имя ребёнка:")
     await callback.answer()
 
 
-@dp.message(RegistrationStates.waiting_dob)
-async def process_dob(message: Message, state: FSMContext) -> None:
+@dp.message(RegistrationStates.waiting_child_name)
+async def process_child_name(message: Message, state: FSMContext) -> None:
     if not message.text:
         return
-    await state.update_data(dob=message.text.strip())
-    await state.set_state(RegistrationStates.waiting_weight)
-    await message.answer("Укажите текущий вес ребенка (например: 34.5):")
+    await state.update_data(child_name=message.text.strip())
+    await state.set_state(RegistrationStates.waiting_dob)
+    await message.answer("Укажите дату рождения ребёнка (ДД.ММ.ГГГГ):")
+
+
+@dp.message(RegistrationStates.waiting_dob)
+async def process_dob(message: Message, state: FSMContext, bot: Bot) -> None:
+    if not message.text:
+        return
+    dob = message.text.strip()
+    data = await state.get_data()
+    child_name = data.get("child_name", "").strip()
+    is_reg_flow = data.get("reg_flow", False)
+
+    if is_reg_flow:
+        user = message.from_user
+        branch = data.get("branch")
+        await state.clear()
+        await set_user_child_info(user.id, child_name, dob)
+
+        await notify_admin(
+            bot,
+            f"✅ <b>Регистрация завершена</b>\n"
+            f"Филиал: <b>{branch_label(branch)}</b>\n"
+            f"Ребёнок: <b>{child_name}</b>\n"
+            f"Дата рождения: {dob}\n"
+            f"Родитель: {user.full_name} (@{user.username or 'нет'})\n"
+            f"ID: <code>{user.id}</code>",
+        )
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            cur = await db.execute("SELECT group_name FROM users WHERE tg_id = ?", (user.id,))
+            row = await cur.fetchone()
+        group_name = row[0] if row else None
+
+        if group_name:
+            await message.answer(
+                f"Спасибо! Данные сохранены:\n"
+                f"Ребёнок: <b>{child_name}</b> ({dob}).",
+                parse_mode="HTML",
+                reply_markup=main_menu_kb(group_name == GROUP_SQUAD),
+            )
+        else:
+            await message.answer(
+                f"Спасибо! Данные сохранены:\n"
+                f"Филиал: <b>{branch_label(branch)}</b>\n"
+                f"Ребёнок: <b>{child_name}</b> ({dob}).\n\n"
+                "Тренер распределит вас в группу в ближайшее время.",
+                parse_mode="HTML",
+            )
+    else:
+        await state.update_data(dob=dob)
+        await state.set_state(RegistrationStates.waiting_weight)
+        await message.answer("Укажите текущий вес ребёнка (например: 34.5):")
 
 
 @dp.message(RegistrationStates.waiting_weight)
@@ -515,17 +791,19 @@ async def process_weight(message: Message, state: FSMContext, bot: Bot) -> None:
         return
     weight = message.text.strip()
     user_data = await state.get_data()
+    child_name = user_data.get("child_name")
     dob = user_data.get("dob")
     await state.clear()
 
-    await update_squad_data(message.from_user.id, dob=dob, weight=weight)
-    await bot.send_message(
-        ADMIN_ID,
+    user = message.from_user
+    await update_squad_data(user.id, child_name=child_name, dob=dob, weight=weight)
+    await notify_admin(
+        bot,
         f"🏆 <b>Новая заявка на соревнование:</b>\n"
-        f"Родитель: {message.from_user.full_name}\n"
+        f"Ребёнок: <b>{child_name}</b>\n"
         f"Дата рождения: {dob}\n"
-        f"Вес: {weight} кг",
-        parse_mode="HTML",
+        f"Вес: <b>{weight} кг</b>\n"
+        f"Родитель: {user.full_name} (@{user.username or 'нет'})",
     )
     await message.answer(
         f"Данные приняты! Вес зафиксирован: <b>{weight} кг</b>.",
@@ -546,17 +824,20 @@ async def cb_admin_new_users(callback: CallbackQuery) -> None:
     if callback.from_user.id != ADMIN_ID:
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT tg_id, full_name, branch FROM users WHERE group_name IS NULL")
+        cur = await db.execute(
+            "SELECT tg_id, full_name, branch, child_name, dob FROM users WHERE group_name IS NULL"
+        )
         rows = await cur.fetchall()
 
     if not rows:
         await callback.message.edit_text("Новых нераспределенных заявок нет.", reply_markup=admin_menu_kb())
         return
 
-    for tg_id, full_name, branch in rows:
+    for tg_id, full_name, branch, child_name, dob in rows:
         b_text = branch_label(branch)
+        child_text = f"\nРебёнок: <b>{child_name or 'не указано'}</b> ({dob or 'не указана'})"
         await callback.message.answer(
-            f"Нераспределенный (<b>{b_text}</b>): <b>{full_name}</b>",
+            f"Нераспределенный (<b>{b_text}</b>): <b>{full_name}</b>{child_text}",
             reply_markup=admin_assign_kb(tg_id),
             parse_mode="HTML",
         )
@@ -577,7 +858,8 @@ async def cb_admin_set_group(callback: CallbackQuery, bot: Bot) -> None:
     try:
         await bot.send_message(
             target_id,
-            f"Администратор добавил вас в группу: <b>{group_label(group_name)}</b>\nФилиал: <b>{branch_label(branch)}</b>",
+            f"Администратор добавил вас в группу: <b>{group_label(group_name)}</b>\n"
+            f"Филиал: <b>{branch_label(branch)}</b>",
             parse_mode="HTML",
             reply_markup=main_menu_kb(bool(is_squad)),
         )
@@ -595,13 +877,13 @@ async def cb_payments_list(callback: CallbackQuery) -> None:
 
     async with aiosqlite.connect(DB_PATH) as db:
         cur = await db.execute(
-            "SELECT tg_id, full_name, paid_month, paid_at FROM users ORDER BY full_name"
+            "SELECT tg_id, full_name, child_name, paid_month, paid_at FROM users ORDER BY full_name"
         )
         rows = await cur.fetchall()
 
     buttons = []
-    for tg_id, full_name, paid_month, paid_at in rows:
-        name_str = full_name if full_name else 'Без имени'
+    for tg_id, full_name, child_name, paid_month, paid_at in rows:
+        name_str = child_name if child_name else (full_name if full_name else "Без имени")
         if paid_month == month_key:
             time_str = f" ({paid_at})" if paid_at else ""
             label = f"✅ {name_str}{time_str}"
@@ -633,7 +915,9 @@ async def cb_admin_delete_menu(callback: CallbackQuery) -> None:
     if callback.from_user.id != ADMIN_ID:
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT tg_id, full_name, username FROM users ORDER BY full_name")
+        cur = await db.execute(
+            "SELECT tg_id, full_name, child_name, username FROM users ORDER BY full_name"
+        )
         rows = await cur.fetchall()
 
     if not rows:
@@ -643,11 +927,11 @@ async def cb_admin_delete_menu(callback: CallbackQuery) -> None:
     buttons = [
         [
             InlineKeyboardButton(
-                text=f"🗑 {name or 'Без имени'} (@{uname or 'нет'})",
+                text=f"🗑 {child or name or 'Без имени'} (@{uname or 'нет'})",
                 callback_data=f"adm:del:{tg_id}",
             )
         ]
-        for tg_id, name, uname in rows
+        for tg_id, name, child, uname in rows
     ]
     buttons.append([InlineKeyboardButton(text="⬅️ Назад", callback_data="adm:back")])
 
@@ -685,17 +969,10 @@ async def cb_start_broadcast(callback: CallbackQuery, state: FSMContext) -> None
         target = f"branch:{args[3]}"
     else:
         target = "all"
-    
+
     await state.update_data(bcast_target=target)
     await state.set_state(BroadcastStates.waiting_group_text)
-    
-    if target == "all":
-        title = "Всем родителям"
-    else:
-        branch_code = target.split(":")[1]
-        title = branch_label(branch_code)
-        
-    await callback.message.answer(f"Введите текст рассылки для группы «{title}»:")
+    await callback.message.answer(f"Введите текст рассылки для аудитории «{audience_label(target)}»:")
     await callback.answer()
 
 
@@ -707,26 +984,92 @@ async def msg_do_broadcast(message: Message, state: FSMContext, bot: Bot) -> Non
     target = data.get("bcast_target", "all")
     await state.clear()
 
-    query = "SELECT tg_id FROM users"
-    params = ()
-    if target.startswith("branch:"):
-        branch_code = target.split(":")[1]
-        query += " WHERE branch = ?"
-        params = (branch_code,)
-
-    async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute(query, params)
-        users = await cur.fetchall()
-
+    user_ids = await get_audience_ids(target)
     sent = 0
-    for (tg_id,) in users:
+    for tg_id in user_ids:
         try:
             await bot.send_message(tg_id, message.text)
             sent += 1
         except Exception:
             pass
 
-    await message.answer(f"Рассылка завершена. Доставлено сообщений: {sent}")
+    await message.answer(
+        f"Рассылка завершена ({audience_label(target)}). Доставлено сообщений: {sent}"
+    )
+
+
+@dp.callback_query(F.data.startswith("adm:poll:"))
+async def cb_start_poll(callback: CallbackQuery, state: FSMContext) -> None:
+    if callback.from_user.id != ADMIN_ID:
+        return
+    args = callback.data.split(":")
+    if args[2] == "branch":
+        target = f"branch:{args[3]}"
+    elif args[2] == "squad":
+        target = "squad"
+    else:
+        target = "all"
+
+    await state.update_data(poll_target=target)
+    await state.set_state(PollStates.waiting_question)
+    await callback.message.answer(
+        f"Введите вопрос голосования для аудитории «{audience_label(target)}»:"
+    )
+    await callback.answer()
+
+
+@dp.message(PollStates.waiting_question)
+async def msg_poll_question(message: Message, state: FSMContext) -> None:
+    if message.from_user.id != ADMIN_ID or not message.text:
+        return
+    question = message.text.strip()
+    if len(question) > 300:
+        await message.answer("Вопрос слишком длинный (максимум 300 символов). Введите короче:")
+        return
+    await state.update_data(poll_question=question)
+    await state.set_state(PollStates.waiting_options)
+    await message.answer(
+        "Введите варианты ответа (от 2 до 10 вариантов) — каждый с новой строки или через запятую:"
+    )
+
+
+@dp.message(PollStates.waiting_options)
+async def msg_poll_options(message: Message, state: FSMContext, bot: Bot) -> None:
+    if message.from_user.id != ADMIN_ID or not message.text:
+        return
+    raw = message.text.replace("\r\n", "\n")
+    if "\n" in raw:
+        parts = [item.strip() for item in raw.split("\n")]
+    else:
+        parts = [item.strip() for item in raw.split(",")]
+    options = [opt for opt in parts if opt][:10]
+
+    if len(options) < 2:
+        await message.answer("Нужно минимум 2 варианта ответа. Введите еще раз:")
+        return
+
+    data = await state.get_data()
+    target = data.get("poll_target", "all")
+    question = data.get("poll_question", "")
+    await state.clear()
+
+    user_ids = await get_audience_ids(target)
+    sent = 0
+    for tg_id in user_ids:
+        try:
+            await bot.send_poll(
+                chat_id=tg_id,
+                question=question,
+                options=options,
+                is_anonymous=False,
+            )
+            sent += 1
+        except Exception:
+            pass
+
+    await message.answer(
+        f"Голосование отправлено ({audience_label(target)}). Доставлено: {sent}"
+    )
 
 
 @dp.callback_query(F.data == "adm:squad_list")
@@ -734,7 +1077,9 @@ async def cb_admin_squad_list(callback: CallbackQuery) -> None:
     if callback.from_user.id != ADMIN_ID:
         return
     async with aiosqlite.connect(DB_PATH) as db:
-        cur = await db.execute("SELECT full_name, dob, weight, branch FROM users WHERE is_squad = 1")
+        cur = await db.execute(
+            "SELECT full_name, child_name, dob, weight, branch FROM users WHERE is_squad = 1"
+        )
         rows = await cur.fetchall()
 
     if not rows:
@@ -742,9 +1087,15 @@ async def cb_admin_squad_list(callback: CallbackQuery) -> None:
         return
 
     text = "🏆 <b>Список сборной:</b>\n\n"
-    for name, dob, weight, branch in rows:
+    for name, child_name, dob, weight, branch in rows:
         b_text = branch_label(branch)
-        text += f"Имя: {name}\nФилиал: {b_text}\nДата рождения: {dob or 'не указана'}\nВес: {weight or 'не указан'} кг\n----\n"
+        text += (
+            f"Ребенок: {child_name or 'не указано'}\n"
+            f"Родитель: {name}\n"
+            f"Филиал: {b_text}\n"
+            f"Дата рождения: {dob or 'не указана'}\n"
+            f"Вес: {weight or 'не указан'} кг\n----\n"
+        )
 
     await callback.message.edit_text(text, parse_mode="HTML", reply_markup=admin_menu_kb())
     await callback.answer()
@@ -790,18 +1141,34 @@ async def automated_reminder_worker() -> None:
                     pass
 
             await bot.session.close()
-            await asyncio.sleep(3600)
+            await asyncio.sleep(60)
         else:
             await asyncio.sleep(60)
 
 
-async def start_web_server():
+async def self_ping_worker(port: int) -> None:
+    url = os.getenv("RENDER_EXTERNAL_URL")
+    if not url:
+        url = f"http://127.0.0.1:{port}/"
+    elif not url.endswith("/"):
+        url = f"{url}/"
+
+    async with web.ClientSession() as session:
+        while True:
+            await asyncio.sleep(240)
+            try:
+                async with session.get(url, timeout=10) as resp:
+                    await resp.text()
+            except Exception:
+                pass
+
+
+async def start_web_server(port: int) -> None:
     app = web.Application()
-    app.router.add_get('/', lambda request: web.Response(text='Bot is running'))
+    app.router.add_get("/", lambda request: web.Response(text="Bot is running"))
     runner = web.AppRunner(app)
     await runner.setup()
-    port = int(os.environ.get('PORT', 8080))
-    site = web.TCPSite(runner, '0.0.0.0', port)
+    site = web.TCPSite(runner, "0.0.0.0", port)
     await site.start()
 
 
@@ -809,10 +1176,12 @@ async def main() -> None:
     bot = Bot(token=BOT_TOKEN)
     await bot.delete_webhook(drop_pending_updates=True)
     await init_db()
-    asyncio.create_task(start_web_server())
+    port = int(os.environ.get("PORT", 8080))
+    await start_web_server(port)
+    asyncio.create_task(self_ping_worker(port))
     asyncio.create_task(automated_reminder_worker())
     await dp.start_polling(bot)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     asyncio.run(main())
