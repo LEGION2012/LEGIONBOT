@@ -629,4 +629,4 @@ async def cb_user_absent(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer("Доступ ограничен.", show_alert=True)
         return
     reply_text = await _send_absent_notice(user.id, user.full_name, user.username, bot)
-    if callback.message
+    if callback.message:
